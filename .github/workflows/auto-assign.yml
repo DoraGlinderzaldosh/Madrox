@@ -1,0 +1,37 @@
+name: Auto Assign
+
+on:
+  issues:
+    types: [opened, edited, labeled, unlabeled]
+  pull_request:
+    types: [opened, edited, labeled, unlabeled]
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+
+    permissions:
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Auto Assign Issues/PRs
+        uses: wow-actions/auto-assign@v3.0.2
+        with:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+          reviewers: |
+            somelamedude-git
+            DoraGlinderzaldosh
+            vedshreepund
+            Kaliagargi
+
+          assignees: |
+            somelamedude-git
+            DoraGlinderzaldosh
+            vedshreepund
+            Kaliagargi
+
+          numberOfReviewers: 2
+          numberOfAssignees: 2
+          skipKeywords: wip, draft
