@@ -1,0 +1,371 @@
+
+syntax = "proto3";
+
+package gpu.lb.v1;
+
+option cc_enable_arenas = true;
+
+// ------------------------------------------
+// ENUMS
+// ------------------------------------------
+
+enum NodeStatus {
+    NODE_STATUS_UNSPECIFIED = 0;
+    NODE_STATUS_AVAILABLE = 1;
+    NODE_STATUS_BUSY = 2;
+    NODE_STATUS_UNAVAILABLE = 3;
+    NODE_STATUS_FAILED = 4;
+}
+
+enum TaskStatus {
+    TASK_STATUS_UNSPECIFIED = 0;
+    TASK_STATUS_PENDING = 1;
+    TASK_STATUS_ASSIGNED = 2;
+    TASK_STATUS_RUNNING = 3;
+    TASK_STATUS_COMPLETED = 4;
+    TASK_STATUS_FAILED = 5;
+}
+
+enum AssignmentStatus {
+    ASSIGNMENT_STATUS_UNSPECIFIED = 0;
+    ASSIGNMENT_STATUS_ACCEPTED = 1;
+    ASSIGNMENT_STATUS_REJECTED = 2;
+    ASSIGNMENT_STATUS_PARTIAL = 3;
+}
+
+enum ComputeBackend {
+    COMPUTE_BACKEND_UNSPECIFIED = 0;
+    COMPUTE_BACKEND_CUDA = 1;
+    COMPUTE_BACKEND_HIP = 2;
+    COMPUTE_BACKEND_OPENCL = 3;
+    COMPUTE_BACKEND_WEBGPU = 4;
+}
+
+// ------------------------------------------
+// GPU INFORMATION
+// ------------------------------------------
+
+message GPUDevice {
+    string device_id = 1;
+    string name = 2;
+    string vendor = 3;
+
+    uint64 total_memory_bytes = 4;
+    uint64 free_memory_bytes = 5;
+
+    uint32 compute_capability_major = 6;
+    uint32 compute_capability_minor = 7;
+
+    ComputeBackend backend = 8;
+    double utilization_percent = 9;
+}
+
+// ------------------------------------------
+// CLIENT INFORMATION
+// ------------------------------------------
+
+message ClientInfo {
+    string client_id = 1;
+    string hostname = 2;
+    string region = 3;
+
+    repeated GPUDevice gpus = 4;
+
+    uint32 cpu_cores = 5;
+    uint64 total_ram_bytes = 6;
+    uint64 available_ram_bytes = 7;
+
+    NodeStatus status = 8;
+}
+
+// ------------------------------------------
+// MASTER INFORMATION
+// ------------------------------------------
+
+message MasterInfo {
+    string master_id = 1;
+    string endpoint = 2;
+    string region = 3;
+
+    uint32 total_slots = 4;
+    uint32 available_slots = 5;
+
+    uint64 total_gpu_memory_bytes = 6;
+    uint64 available_gpu_memory_bytes = 7;
+
+    double average_gpu_utilization = 8;
+
+    uint32 connected_clients = 9;
+    NodeStatus status = 10;
+}
+
+// ------------------------------------------
+// MASTER REGISTRATION
+// ------------------------------------------
+
+message RegisterMasterRequest {
+    MasterInfo master = 1;
+    string protocol_version = 2;
+}
+
+message RegisterMasterResponse {
+    bool accepted = 1;
+    string master_id = 2;
+    string lease_id = 3;
+    uint64 heartbeat_interval_ms = 4;
+    string message = 5;
+}
+
+// ------------------------------------------
+// MASTER HEARTBEAT
+// ------------------------------------------
+
+message MasterHeartbeatRequest {
+    string master_id = 1;
+    string lease_id = 2;
+
+    uint64 sequence_number = 3;
+    uint64 timestamp_ms = 4;
+}
+
+message MasterHeartbeatResponse {
+    bool accepted = 1;
+    uint64 next_heartbeat_ms = 2;
+    string message = 3;
+}
+
+// ------------------------------------------
+// RESOURCE REPORTING
+// ------------------------------------------
+
+message ResourceReportRequest {
+    string master_id = 1;
+    string lease_id = 2;
+
+    uint64 sequence_number = 3;
+
+    uint32 total_slots = 4;
+    uint32 available_slots = 5;
+
+    uint64 total_gpu_memory_bytes = 6;
+    uint64 available_gpu_memory_bytes = 7;
+
+    double average_gpu_utilization = 8;
+
+    uint32 connected_clients = 9;
+    uint64 timestamp_ms = 10;
+}
+
+message ResourceReportResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ------------------------------------------
+// SUBTASK REQUIREMENTS
+// ------------------------------------------
+
+message TaskRequirements {
+    uint64 minimum_gpu_memory_bytes = 1;
+
+    uint32 minimum_compute_capability_major = 2;
+    uint32 minimum_compute_capability_minor = 3;
+
+    repeated ComputeBackend supported_backends = 4;
+
+    uint32 minimum_cpu_cores = 5;
+    uint64 minimum_ram_bytes = 6;
+}
+
+// ------------------------------------------
+// SUBTASK
+// ------------------------------------------
+
+message Subtask {
+    string task_id = 1;
+    string parent_job_id = 2;
+
+    uint32 priority = 3;
+
+    TaskRequirements requirements = 4;
+
+    string payload_uri = 5;
+    string payload_sha256 = 6;
+    uint64 payload_size_bytes = 7;
+
+    uint64 estimated_execution_time_ms = 8;
+}
+
+// ------------------------------------------
+// TASK BATCH ASSIGNMENT
+// ------------------------------------------
+
+message AssignTasksRequest {
+    string assignment_id = 1;
+    string master_id = 2;
+
+    repeated Subtask subtasks = 3;
+
+    uint64 lease_expiry_ms = 4;
+}
+
+message RejectedTask {
+    string task_id = 1;
+    string reason = 2;
+}
+
+message AssignTasksResponse {
+    string assignment_id = 1;
+
+    AssignmentStatus status = 2;
+
+    repeated string accepted_task_ids = 3;
+    repeated RejectedTask rejected_tasks = 4;
+
+    uint64 timestamp_ms = 5;
+}
+
+// ------------------------------------------
+// CLIENT REGISTRATION
+// ------------------------------------------
+
+message RegisterClientRequest {
+    ClientInfo client = 1;
+}
+
+message RegisterClientResponse {
+    bool accepted = 1;
+    string client_id = 2;
+    uint64 heartbeat_interval_ms = 3;
+    string message = 4;
+}
+
+// ------------------------------------------
+// CLIENT HEARTBEAT
+// ------------------------------------------
+
+message ClientHeartbeatRequest {
+    string client_id = 1;
+    uint64 sequence_number = 2;
+    uint64 timestamp_ms = 3;
+    NodeStatus status = 4;
+}
+
+message ClientHeartbeatResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ------------------------------------------
+// CLIENT TASK PULLING
+// ------------------------------------------
+
+message PullTaskRequest {
+    string client_id = 1;
+}
+
+message PullTaskResponse {
+    bool task_available = 1;
+    Subtask task = 2;
+    string assignment_id = 3;
+    uint64 lease_expiry_ms = 4;
+}
+
+// ------------------------------------------
+// TASK ACKNOWLEDGEMENT
+// ------------------------------------------
+
+message AcknowledgeTaskRequest {
+    string client_id = 1;
+    string task_id = 2;
+    bool accepted = 3;
+    string rejection_reason = 4;
+}
+
+message AcknowledgeTaskResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ------------------------------------------
+// TASK RESULT
+// ------------------------------------------
+
+message SubmitTaskResultRequest {
+    string client_id = 1;
+    string task_id = 2;
+
+    TaskStatus status = 3;
+
+    string result_uri = 4;
+    string result_sha256 = 5;
+    uint64 result_size_bytes = 6;
+
+    uint64 execution_time_ms = 7;
+}
+
+message SubmitTaskResultResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ------------------------------------------
+// MASTER -> SUPERMASTER TASK COMPLETION
+// ------------------------------------------
+
+message ReportTaskCompletionRequest {
+    string master_id = 1;
+    string task_id = 2;
+
+    TaskStatus status = 3;
+
+    string result_uri = 4;
+    string result_sha256 = 5;
+
+    uint64 execution_time_ms = 6;
+}
+
+message ReportTaskCompletionResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ------------------------------------------
+// RPC SERVICES
+// ------------------------------------------
+
+service SupermasterService {
+
+    rpc RegisterMaster(RegisterMasterRequest)
+        returns (RegisterMasterResponse);
+
+    rpc MasterHeartbeat(MasterHeartbeatRequest)
+        returns (MasterHeartbeatResponse);
+
+    rpc ReportResources(ResourceReportRequest)
+        returns (ResourceReportResponse);
+
+    rpc ReportTaskCompletion(ReportTaskCompletionRequest)
+        returns (ReportTaskCompletionResponse);
+}
+
+service MasterService {
+
+    rpc AssignTasks(AssignTasksRequest)
+        returns (AssignTasksResponse);
+
+    rpc RegisterClient(RegisterClientRequest)
+        returns (RegisterClientResponse);
+
+    rpc ClientHeartbeat(ClientHeartbeatRequest)
+        returns (ClientHeartbeatResponse);
+
+    rpc PullTask(PullTaskRequest)
+        returns (PullTaskResponse);
+
+    rpc AcknowledgeTask(AcknowledgeTaskRequest)
+        returns (AcknowledgeTaskResponse);
+
+    rpc SubmitTaskResult(SubmitTaskResultRequest)
+        returns (SubmitTaskResultResponse);
+}
