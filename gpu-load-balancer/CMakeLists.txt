@@ -47,8 +47,22 @@ target_link_libraries(master_core PUBLIC gpu_protocol gRPC::grpc++)
 add_executable(master src/master_main.cpp)
 target_link_libraries(master PRIVATE master_core)
 
-add_executable(mock_supermaster src/mock_supermaster.cpp)
-target_link_libraries(mock_supermaster PRIVATE gpu_protocol)
-
 add_executable(simulated_client src/simulated_client.cpp)
 target_link_libraries(simulated_client PRIVATE gpu_protocol)
+
+add_library(supermaster_core STATIC
+    src/supermaster/master_registry.cpp
+    src/supermaster/master_health_tracker.cpp
+    src/supermaster/resource_tracker.cpp
+    src/supermaster/subtask_queue.cpp
+    src/supermaster/master_selector.cpp
+    src/supermaster/supermaster_service.cpp
+)
+target_include_directories(supermaster_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(supermaster_core PUBLIC gpu_protocol gRPC::grpc++)
+
+add_executable(supermaster src/supermaster/supermaster_main.cpp)
+target_link_libraries(supermaster PRIVATE supermaster_core)
+
+add_executable(submit_subtasks src/supermaster/submit_subtasks.cpp)
+target_link_libraries(submit_subtasks PRIVATE gpu_protocol)

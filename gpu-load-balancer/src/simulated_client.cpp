@@ -58,7 +58,16 @@ int main(int argc, char** argv) {
         heartbeat.set_status(gpu::lb::v1::NODE_STATUS_AVAILABLE);
         gpu::lb::v1::ClientHeartbeatResponse heartbeat_response;
         grpc::ClientContext heartbeat_context;
-        stub->ClientHeartbeat(&heartbeat_context, heartbeat, &heartbeat_response);
+        auto heartbeat_status = stub->ClientHeartbeat(&heartbeat_context, heartbeat, &heartbeat_response);
+        if (!heartbeat_status.ok() || !heartbeat_response.accepted()) {
+            std::cerr << "[GPU Client " << client_id << "] heartbeat failed: "
+                      << (heartbeat_status.ok() ? heartbeat_response.message()
+                                                : heartbeat_status.error_message())
+                      << '\n';
+        } else {
+            std::cout << "[GPU Client " << client_id << "] heartbeat sent"
+                      << " | sequence=" << sequence << '\n';
+        }
 
         gpu::lb::v1::PullTaskRequest pull;
         pull.set_client_id(client_id);

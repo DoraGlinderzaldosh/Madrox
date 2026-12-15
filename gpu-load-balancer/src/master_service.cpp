@@ -1,5 +1,6 @@
 #include "master/master_service.hpp"
 #include <chrono>
+#include <iostream>
 
 namespace {
 uint64_t nowMs() {
@@ -31,6 +32,13 @@ grpc::Status MasterServiceImpl::RegisterClient(grpc::ServerContext*,
     response->set_client_id(request->client().client_id());
     response->set_heartbeat_interval_ms(5000);
     response->set_message(ok ? "registered" : "client_id and at least one GPU are required");
+    if (ok) {
+        std::cout << "[Master] registered GPU client " << request->client().client_id()
+                  << " | GPUs=" << request->client().gpus_size()
+                  << " | region=" << request->client().region() << '\n';
+    } else {
+        std::cerr << "[Master] rejected GPU client registration\n";
+    }
     return grpc::Status::OK;
 }
 
@@ -39,6 +47,15 @@ grpc::Status MasterServiceImpl::ClientHeartbeat(grpc::ServerContext*,
     bool ok = clients_.heartbeat(request->client_id(), request->sequence_number(), request->status());
     response->set_accepted(ok);
     response->set_message(ok ? "heartbeat accepted" : "unknown client or stale sequence number");
+    if (ok) {
+        std::cout << "[Master] heartbeat received from GPU client "
+                  << request->client_id() << " | sequence="
+                  << request->sequence_number() << '\n';
+    } else {
+        std::cerr << "[Master] rejected heartbeat from GPU client "
+                  << request->client_id() << " | sequence="
+                  << request->sequence_number() << '\n';
+    }
     return grpc::Status::OK;
 }
 

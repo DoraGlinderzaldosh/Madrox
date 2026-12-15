@@ -334,7 +334,19 @@ message ReportTaskCompletionResponse {
 // RPC SERVICES
 // ------------------------------------------
 
+
+message SubmitSubtasksRequest {
+    repeated Subtask subtasks = 1;
+}
+message SubmitSubtasksResponse {
+    uint32 accepted_count = 1;
+    repeated string rejected_task_ids = 2;
+    string message = 3;
+}
+
 service SupermasterService {
+
+    rpc SubmitSubtasks(SubmitSubtasksRequest) returns (SubmitSubtasksResponse);
 
     rpc RegisterMaster(RegisterMasterRequest)
         returns (RegisterMasterResponse);

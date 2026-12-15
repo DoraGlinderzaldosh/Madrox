@@ -61,9 +61,14 @@ void SupermasterReporter::run() {
         heartbeat_context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
         auto heartbeat_status = stub_->MasterHeartbeat(&heartbeat_context, heartbeat, &heartbeat_response);
         if (!heartbeat_status.ok() || !heartbeat_response.accepted()) {
-            std::cerr << "Master heartbeat failed\n";
+            std::cerr << "[Master " << master_id_ << "] heartbeat failed: "
+                      << (heartbeat_status.ok() ? heartbeat_response.message()
+                                                : heartbeat_status.error_message())
+                      << '\n';
             continue;
         }
+        std::cout << "[Master " << master_id_ << "] heartbeat sent"
+                  << " | sequence=" << sequence_ << '\n';
 
         auto info = resources_.snapshot(master_id_, endpoint_, region_);
         gpu::lb::v1::ResourceReportRequest report;
@@ -82,7 +87,21 @@ void SupermasterReporter::run() {
         grpc::ClientContext report_context;
         report_context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
         auto report_status = stub_->ReportResources(&report_context, report, &report_response);
-        if (!report_status.ok() || !report_response.accepted())
-            std::cerr << "Resource report failed\n";
+        if (!report_status.ok() || !report_response.accepted()) {
+            std::cerr << "[Master " << master_id_ << "] resource report failed: "
+                      << (report_status.ok() ? report_response.message()
+                                             : report_status.error_message())
+                      << '\n';
+        } else {
+            std::cout << "[Master " << master_id_ << "] resource report sent"
+                      << " | GPU slots=" << info.available_slots()
+                      << "/" << info.total_slots()
+                      << " | free GPU memory="
+                      << info.available_gpu_memory_bytes() / (1024 * 1024)
+                      << " MiB | average utilization="
+                      << info.average_gpu_utilization()
+                      << "% | connected clients=" << info.connected_clients()
+                      << '\n';
+        }
     }
 }
