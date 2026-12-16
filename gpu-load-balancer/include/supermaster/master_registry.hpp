@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_lb.pb.h"
+#include "supermaster/storage/postgres_store.hpp"
 #include <chrono>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@ struct MasterRecord {
 
 class MasterRegistry {
 public:
+    explicit MasterRegistry(PostgresStore& store) : store_(store) {}
     bool registerMaster(const gpu::lb::v1::MasterInfo&, const std::string&, std::string&);
     bool heartbeat(const std::string&, const std::string&, uint64_t);
     bool updateResources(const gpu::lb::v1::ResourceReportRequest&, const std::string&);
@@ -28,6 +30,7 @@ public:
     bool reserve(const std::string&, uint32_t, uint64_t);
     void release(const std::string&, uint32_t, uint64_t);
 private:
+    PostgresStore& store_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, MasterRecord> masters_;
 };

@@ -1,5 +1,6 @@
 #pragma once
 #include "supermaster/master_registry.hpp"
+#include "supermaster/storage/postgres_store.hpp"
 #include "supermaster/resource_tracker.hpp"
 #include "supermaster/subtask_queue.hpp"
 #include "supermaster/master_selector.hpp"
@@ -9,7 +10,7 @@
 #include <thread>
 class SupermasterServiceImpl final : public gpu::lb::v1::SupermasterService::Service {
 public:
-    SupermasterServiceImpl();
+    explicit SupermasterServiceImpl(PostgresStore& store);
     ~SupermasterServiceImpl();
     grpc::Status RegisterMaster(grpc::ServerContext*, const gpu::lb::v1::RegisterMasterRequest*, gpu::lb::v1::RegisterMasterResponse*) override;
     grpc::Status MasterHeartbeat(grpc::ServerContext*, const gpu::lb::v1::MasterHeartbeatRequest*, gpu::lb::v1::MasterHeartbeatResponse*) override;
@@ -18,6 +19,7 @@ public:
     grpc::Status SubmitSubtasks(grpc::ServerContext*, const gpu::lb::v1::SubmitSubtasksRequest*, gpu::lb::v1::SubmitSubtasksResponse*) override;
 private:
     void dispatchLoop();
+    PostgresStore& store_;
     MasterRegistry registry_;
     MasterHealthTracker health_;
     ResourceTracker resources_;
