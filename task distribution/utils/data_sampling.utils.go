@@ -3,15 +3,12 @@ package utils
 import (
 	"encoding/csv"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math/rand"
 	"os"
 	"sync"
 )
 
-// WorkerFile wraps an output file and a buffered channel of row batches.
-// One dedicated goroutine per WorkerFile drains the channel and writes to the file.
 type WorkerFile struct {
 	File  *os.File
 	Ch    chan [][]string
@@ -36,55 +33,145 @@ func batchSizeFromBudget(ramBudgetBytes, avgRowBytes uint64) int {
 	return int(size)
 }
 
-// buildCDF normalizes weights and builds a cumulative distribution function.
-// Raw AHP scores are accepted — normalization is done internally.
-func buildCDF(weights []float64) ([]float64, error) {
-	var sum float64
-	for _, w := range weights {
-		if w < 0 {
-			return nil, fmt.Errorf("weights must be non-negative")
+func createWorkers(M uint64, tmpDir string) ([]*WorkerFile, error) {
+	const workerChanCap = 64
+	workers := make([]*WorkerFile, M)
+	for i := uint64(0); i < M; i++ {
+		path := fmt.Sprintf("%s/worker_%d.csv", tmpDir, i)
+		fd, err := os.Create(path)
+		if err != nil {
+			for j := uint64(0); j < i; j++ {
+				workers[j].Close()
+			}
+			return nil, fmt.Errorf("creating worker file %d: %w", i, err)
 		}
-		sum += w
-	}
-	if sum == 0 {
-		return nil, fmt.Errorf("weights must not all be zero")
-	}
-	cdf := make([]float64, len(weights))
-	var cumulative float64
-	for i, w := range weights {
-		cumulative += w / sum
-		cdf[i] = cumulative
-	}
-	return cdf, nil
-}
-
-// sampleWorker picks a worker index using the prebuilt CDF and a random float.
-func sampleWorker(cdf []float64, rng *rand.Rand) int {
-	r := rng.Float64()
-	for i, c := range cdf {
-		if r < c {
-			return i
+		workers[i] = &WorkerFile{
+			File: fd,
+			Ch:   make(chan [][]string, workerChanCap),
 		}
 	}
-	return len(cdf) - 1
+	return workers, nil
 }
 
-// hashFileToDispatcher maps a CSV filename to one of D dispatchers via FNV hash.
-func hashFileToDispatcher(name string, D uint64) uint64 {
-	h := fnv.New64a()
-	h.Write([]byte(name))
-	return h.Sum64() % D
+func launchWriters(workers []*WorkerFile) (*sync.WaitGroup, chan error) {
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(workers))
+	for i, w := range workers {
+		wg.Add(1)
+		go func(w *WorkerFile, idx int) {
+			defer wg.Done()
+			cw := csv.NewWriter(w.File)
+			for batch := range w.Ch {
+				for _, row := range batch {
+					if err := cw.Write(row); err != nil {
+						errCh <- fmt.Errorf("worker %d write: %w", idx, err)
+						return
+					}
+				}
+				cw.Flush()
+				if err := cw.Error(); err != nil {
+					errCh <- fmt.Errorf("worker %d flush: %w", idx, err)
+					return
+				}
+				w.Count += uint64(len(batch))
+			}
+		}(w, i)
+	}
+	return &wg, errCh
 }
 
-// ConvertIID streams rows from csvFiles, distributes them across M worker
+func launchDispatchers(D uint64, dispatchChans []chan []string, workers []*WorkerFile, cdf []float64, K int) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for i := uint64(0); i < D; i++ {
+		wg.Add(1)
+		go func(inCh chan []string) {
+			defer wg.Done()
+
+			rng := rand.New(rand.NewSource(rand.Int63()))
+			buf := make([][]string, 0, K*2)
+
+			tryDispatch := func() {
+				for len(buf) > 0 {
+					idx := sampleWorker(cdf, rng)
+					w := workers[idx]
+					avail := cap(w.Ch) - len(w.Ch)
+					if avail <= 0 {
+						continue
+					}
+					send := avail
+					if send > len(buf) {
+						send = len(buf)
+					}
+					batch := make([][]string, send)
+					copy(batch, buf[:send])
+					buf = buf[send:]
+					w.Ch <- batch
+				}
+			}
+
+			for {
+				if len(buf) >= K {
+					tryDispatch()
+					continue
+				}
+				row, ok := <-inCh
+				if !ok {
+					for len(buf) > 0 {
+						before := len(buf)
+						tryDispatch()
+						if len(buf) == before {
+							idx := sampleWorker(cdf, rng)
+							w := workers[idx]
+							send := cap(w.Ch)
+							if send > len(buf) {
+								send = len(buf)
+							}
+							batch := make([][]string, send)
+							copy(batch, buf[:send])
+							buf = buf[send:]
+							w.Ch <- batch
+						}
+					}
+					return
+				}
+				buf = append(buf, row)
+			}
+		}(dispatchChans[i])
+	}
+	return &wg
+}
+
+func launchReaders(csvFiles []*os.File, D uint64, dispatchChans []chan []string) (*sync.WaitGroup, chan error) {
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(csvFiles))
+	for _, f := range csvFiles {
+		wg.Add(1)
+		go func(f *os.File) {
+			defer wg.Done()
+			inCh := dispatchChans[hashFileToDispatcher(f.Name(), D)]
+			r := csv.NewReader(f)
+			r.ReuseRecord = true
+			for {
+				record, err := r.Read()
+				if err == io.EOF {
+					return
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("reading %q: %w", f.Name(), err)
+					return
+				}
+				row := make([]string, len(record))
+				copy(row, record)
+				inCh <- row
+			}
+		}(f)
+	}
+	return &wg, errCh
+}
+
+// ConvertIID streams rows from csvFiles and distributes them across M worker
 // output files using D dispatcher goroutines with weighted random worker selection.
-//
-// Parameters:
-//   - M             : number of worker output files
-//   - D             : number of dispatcher goroutines
-//   - ramBudgetBytes: memory budget sizing each dispatcher's input channel
-//   - K             : dispatcher accumulation threshold before a dispatch round
-//   - weights       : per-worker selection probabilities (raw scores, normalized internally)
+// weights accepts raw AHP scores and normalizes them internally.
 func ConvertIID(csvFiles []*os.File, M, D uint64, ramBudgetBytes uint64, K int, weights []float64) ([]*WorkerFile, error) {
 	if M == 0 {
 		return nil, fmt.Errorf("M must be at least 1")
@@ -110,163 +197,28 @@ func ConvertIID(csvFiles []*os.File, M, D uint64, ramBudgetBytes uint64, K int, 
 		return nil, fmt.Errorf("building CDF: %w", err)
 	}
 
-	const workerChanCap = 64
-
-	// Create M worker files and their channels.
 	tmpDir, err := os.MkdirTemp("", "iid_workers_*")
 	if err != nil {
 		return nil, fmt.Errorf("creating worker temp dir: %w", err)
 	}
 
-	workers := make([]*WorkerFile, M)
-	for i := uint64(0); i < M; i++ {
-		path := fmt.Sprintf("%s/worker_%d.csv", tmpDir, i)
-		fd, err := os.Create(path)
-		if err != nil {
-			for j := uint64(0); j < i; j++ {
-				workers[j].Close()
-			}
-			os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("creating worker file %d: %w", i, err)
-		}
-		workers[i] = &WorkerFile{
-			File: fd,
-			Ch:   make(chan [][]string, workerChanCap),
-		}
+	workers, err := createWorkers(M, tmpDir)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
 	}
 
-	// Writer goroutines — one per worker.
-	var writerWg sync.WaitGroup
-	writerErrCh := make(chan error, M)
+	writerWg, writerErrCh := launchWriters(workers)
 
-	for i := uint64(0); i < M; i++ {
-		writerWg.Add(1)
-		go func(w *WorkerFile, idx uint64) {
-			defer writerWg.Done()
-			cw := csv.NewWriter(w.File)
-			for batch := range w.Ch {
-				for _, row := range batch {
-					if err := cw.Write(row); err != nil {
-						writerErrCh <- fmt.Errorf("worker %d write: %w", idx, err)
-						return
-					}
-				}
-				cw.Flush()
-				if err := cw.Error(); err != nil {
-					writerErrCh <- fmt.Errorf("worker %d flush: %w", idx, err)
-					return
-				}
-				w.Count += uint64(len(batch))
-			}
-		}(workers[i], i)
-	}
-
-	// D dispatcher input channels — each dispatcher owns one.
 	chanCap := batchSizeFromBudget(ramBudgetBytes, 256)
 	dispatchChans := make([]chan []string, D)
 	for i := uint64(0); i < D; i++ {
 		dispatchChans[i] = make(chan []string, chanCap)
 	}
 
-	// Dispatcher goroutines — one per channel.
-	var dispatcherWg sync.WaitGroup
-	for i := uint64(0); i < D; i++ {
-		dispatcherWg.Add(1)
-		go func(inCh chan []string, id uint64) {
-			defer dispatcherWg.Done()
+	dispatcherWg := launchDispatchers(D, dispatchChans, workers, cdf, K)
+	readerWg, readerErrCh := launchReaders(csvFiles, D, dispatchChans)
 
-			rng := rand.New(rand.NewSource(rand.Int63()))
-			buf := make([][]string, 0, K*2)
-
-			tryDispatch := func() {
-				for len(buf) > 0 {
-					idx := sampleWorker(cdf, rng)
-					w := workers[idx]
-
-					avail := cap(w.Ch) - len(w.Ch)
-					if avail <= 0 {
-						// Worker full — try another sample next iteration.
-						// A single skip avoids hot-spinning on a full worker.
-						continue
-					}
-
-					send := avail
-					if send > len(buf) {
-						send = len(buf)
-					}
-
-					batch := make([][]string, send)
-					copy(batch, buf[:send])
-					buf = buf[send:]
-
-					w.Ch <- batch
-				}
-			}
-
-			for {
-				if len(buf) >= K {
-					tryDispatch()
-					continue
-				}
-
-				row, ok := <-inCh
-				if !ok {
-					// Drain remaining buffer.
-					for len(buf) > 0 {
-						before := len(buf)
-						tryDispatch()
-						if len(buf) == before {
-							// All sampled workers full — block on a randomly chosen one.
-							idx := sampleWorker(cdf, rng)
-							w := workers[idx]
-							send := cap(w.Ch)
-							if send > len(buf) {
-								send = len(buf)
-							}
-							batch := make([][]string, send)
-							copy(batch, buf[:send])
-							buf = buf[send:]
-							w.Ch <- batch
-						}
-					}
-					return
-				}
-
-				buf = append(buf, row)
-			}
-		}(dispatchChans[i], i)
-	}
-
-	// Reader goroutines — one per CSV, hashed to a dispatcher.
-	var readerWg sync.WaitGroup
-	readerErrCh := make(chan error, len(csvFiles))
-
-	for _, csvFile := range csvFiles {
-		readerWg.Add(1)
-		go func(f *os.File) {
-			defer readerWg.Done()
-			dispIdx := hashFileToDispatcher(f.Name(), D)
-			inCh := dispatchChans[dispIdx]
-
-			r := csv.NewReader(f)
-			r.ReuseRecord = true
-			for {
-				record, err := r.Read()
-				if err == io.EOF {
-					return
-				}
-				if err != nil {
-					readerErrCh <- fmt.Errorf("reading %q: %w", f.Name(), err)
-					return
-				}
-				row := make([]string, len(record))
-				copy(row, record)
-				inCh <- row
-			}
-		}(csvFile)
-	}
-
-	// Close dispatcher channels once all readers finish.
 	go func() {
 		readerWg.Wait()
 		for i := uint64(0); i < D; i++ {
@@ -274,7 +226,6 @@ func ConvertIID(csvFiles []*os.File, M, D uint64, ramBudgetBytes uint64, K int, 
 		}
 	}()
 
-	// Wait for all dispatchers to drain, then close worker channels.
 	dispatcherWg.Wait()
 
 	for _, w := range workers {

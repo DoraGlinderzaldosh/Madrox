@@ -9,9 +9,6 @@ import (
 	"strings"
 )
 
-// UnzipCSVs opens a zip archive at zipPath, extracts all .csv files
-// into a temporary directory, and returns open *os.File handles for each.
-// The caller is responsible for closing the files when done.
 func UnzipCSVs(zipPath string) ([]*os.File, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -34,11 +31,9 @@ func UnzipCSVs(zipPath string) ([]*os.File, error) {
 			continue
 		}
 
-		// Sanitize path to prevent zip-slip
 		destPath := filepath.Join(tmpDir, filepath.Base(f.Name))
 
 		if err := extractFile(f, destPath); err != nil {
-			// Close any already-opened files before returning
 			for _, opened := range csvFiles {
 				opened.Close()
 			}
