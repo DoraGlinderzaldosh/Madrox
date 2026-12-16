@@ -3,6 +3,9 @@
 bool MasterRegistry::registerMaster(const gpu::lb::v1::MasterInfo& info,
                                     const std::string& lease, std::string& message) {
     if (info.master_id().empty() || lease.empty()) { message = "master_id and lease required"; return false; }
+    auto persisted = info;
+    persisted.set_status(gpu::lb::v1::NODE_STATUS_AVAILABLE);
+    if (!store_.saveMaster(persisted, lease)) { message = "database rejected registration"; return false; }
     std::lock_guard lock(mutex_);
     auto& record = masters_[info.master_id()];
     record.info = info;
@@ -10,8 +13,9 @@ bool MasterRegistry::registerMaster(const gpu::lb::v1::MasterInfo& info,
     record.last_heartbeat = std::chrono::steady_clock::now();
     record.last_heartbeat_sequence = 0;
     record.last_resource_sequence = 0;
-    record.reserved_slots = 0;
-    record.reserved_memory_bytes = 0;
+    auto reservations = store_.masterReservations(info.master_id());
+    record.reserved_slots = reservations.first;
+    record.reserved_memory_bytes = reservations.second;
     record.info.set_status(gpu::lb::v1::NODE_STATUS_AVAILABLE);
     message = "registered";
     return true;
@@ -21,6 +25,7 @@ bool MasterRegistry::heartbeat(const std::string& id, const std::string& lease, 
     std::lock_guard lock(mutex_);
     auto it = masters_.find(id);
     if (it == masters_.end() || it->second.lease_id != lease || seq <= it->second.last_heartbeat_sequence) return false;
+    if (!store_.updateHeartbeat(id, lease, seq)) return false;
     it->second.last_heartbeat_sequence = seq;
     it->second.last_heartbeat = std::chrono::steady_clock::now();
     if (it->second.info.status() == gpu::lb::v1::NODE_STATUS_UNAVAILABLE ||
@@ -34,6 +39,7 @@ bool MasterRegistry::updateResources(const gpu::lb::v1::ResourceReportRequest& r
     auto it = masters_.find(r.master_id());
     if (it == masters_.end() || it->second.lease_id != lease ||
         r.sequence_number() <= it->second.last_resource_sequence) return false;
+    if (!store_.updateMasterResources(r)) return false;
     auto& rec = it->second;
     rec.last_resource_sequence = r.sequence_number();
     rec.info.set_total_slots(r.total_slots());
@@ -50,6 +56,7 @@ bool MasterRegistry::markUnavailable(const std::string& id) {
     std::lock_guard lock(mutex_);
     auto it = masters_.find(id);
     if (it == masters_.end()) return false;
+    if (!store_.markMasterUnavailable(id)) return false;
     it->second.info.set_status(gpu::lb::v1::NODE_STATUS_UNAVAILABLE);
     return true;
 }

@@ -12,8 +12,8 @@ uint64_t nowMs() {
 std::string makeLease(const std::string& id) { return "lease-" + id + "-" + std::to_string(nowMs()); }
 }
 
-SupermasterServiceImpl::SupermasterServiceImpl()
-    : health_(registry_), resources_(registry_), selector_(registry_),
+SupermasterServiceImpl::SupermasterServiceImpl(PostgresStore& store)
+    : store_(store), registry_(store), health_(registry_), resources_(registry_), queue_(store), selector_(registry_),
       dispatcher_(&SupermasterServiceImpl::dispatchLoop, this) {}
 
 SupermasterServiceImpl::~SupermasterServiceImpl() {
@@ -77,7 +77,9 @@ grpc::Status SupermasterServiceImpl::ReportResources(grpc::ServerContext*,
 grpc::Status SupermasterServiceImpl::ReportTaskCompletion(grpc::ServerContext*,
     const gpu::lb::v1::ReportTaskCompletionRequest* req, gpu::lb::v1::ReportTaskCompletionResponse* res) {
     auto record = registry_.get(req->master_id());
-    bool ok = record.has_value();
+    auto completedMemory = record ? store_.completeTask(*req) : std::nullopt;
+    bool ok = completedMemory.has_value();
+    if (ok) registry_.release(req->master_id(), 1, *completedMemory);
     res->set_accepted(ok);
     res->set_message(ok ? "completion notification received" : "unknown master");
     return grpc::Status::OK;
@@ -111,19 +113,28 @@ void SupermasterServiceImpl::dispatchLoop() {
             queue_.requeue(task);
             continue;
         }
+        const std::string assignmentId = "assignment-" + task.task_id();
+        const uint64_t leaseExpiry = nowMs() + 30000;
+        if (!store_.assignTask(task, selected->info.master_id(), assignmentId, leaseExpiry, memory)) {
+            registry_.release(selected->info.master_id(), 1, memory);
+            queue_.requeue(task);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
         auto channel = grpc::CreateChannel(selected->info.endpoint(), grpc::InsecureChannelCredentials());
         auto stub = gpu::lb::v1::MasterService::NewStub(channel);
         gpu::lb::v1::AssignTasksRequest request;
-        request.set_assignment_id("assignment-" + task.task_id());
+        request.set_assignment_id(assignmentId);
         request.set_master_id(selected->info.master_id());
         *request.add_subtasks() = task;
-        request.set_lease_expiry_ms(nowMs() + 30000);
+        request.set_lease_expiry_ms(leaseExpiry);
         gpu::lb::v1::AssignTasksResponse response;
         grpc::ClientContext context;
         context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
         auto status = stub->AssignTasks(&context, request, &response);
         bool accepted = status.ok() && response.accepted_task_ids_size() > 0;
         if (!accepted) {
+            store_.requeueTask(task.task_id(), selected->info.master_id(), memory);
             registry_.release(selected->info.master_id(), 1, memory);
             queue_.requeue(task);
             std::cerr << "[Supermaster] assignment failed for " << task.task_id()

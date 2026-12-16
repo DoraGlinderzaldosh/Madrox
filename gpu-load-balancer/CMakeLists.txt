@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Protobuf REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+find_package(PostgreSQL REQUIRED)
 
 set(PROTO_FILE ${CMAKE_CURRENT_SOURCE_DIR}/common/proto/gpu_lb.proto)
 set(GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -57,9 +58,10 @@ add_library(supermaster_core STATIC
     src/supermaster/subtask_queue.cpp
     src/supermaster/master_selector.cpp
     src/supermaster/supermaster_service.cpp
+    src/supermaster/storage/postgres_store.cpp
 )
 target_include_directories(supermaster_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(supermaster_core PUBLIC gpu_protocol gRPC::grpc++)
+target_link_libraries(supermaster_core PUBLIC gpu_protocol gRPC::grpc++ PostgreSQL::PostgreSQL)
 
 add_executable(supermaster src/supermaster/supermaster_main.cpp)
 target_link_libraries(supermaster PRIVATE supermaster_core)
