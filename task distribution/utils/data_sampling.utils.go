@@ -4,26 +4,22 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"sync"
 )
 
-// WorkerFile wraps an output file descriptor with its own write mutex,
-// allowing concurrent goroutines to safely append rows to it.
+// WorkerFile wraps an output file and a buffered channel of row batches.
+// One dedicated goroutine per WorkerFile drains the channel and writes to the file.
 type WorkerFile struct {
 	File  *os.File
-	Mu    sync.Mutex
-	Count uint64 // total rows written to this worker
+	Ch    chan [][]string
+	Count uint64
 }
 
-// Close closes the underlying file. Safe to call after all goroutines finish.
 func (w *WorkerFile) Close() error {
 	return w.File.Close()
 }
 
-// batchSizeFromBudget estimates how many CSV rows fit within ramBudgetBytes.
-// avgRowBytes is a rough per-row byte estimate (defaults to 256 if 0).
 func batchSizeFromBudget(ramBudgetBytes, avgRowBytes uint64) int {
 	if avgRowBytes == 0 {
 		avgRowBytes = 256
@@ -38,73 +34,12 @@ func batchSizeFromBudget(ramBudgetBytes, avgRowBytes uint64) int {
 	return int(size)
 }
 
-// randomBitmask generates a random uint64 bitmask with M bits considered.
-// At least one bit is always set so we never get an empty worker set.
-func randomBitmask(M uint64) uint64 {
-	mask := rand.Uint64()
-	// Keep only the lower M bits
-	if M < 64 {
-		mask &= (1 << M) - 1
-	}
-	if mask == 0 {
-		// Ensure at least one worker is always selected
-		mask = 1 << (rand.Uint64() % M)
-	}
-	return mask
-}
-
-// setWorkers returns the indices of workers whose bit is set in mask.
-func setWorkers(mask uint64, M uint64) []uint64 {
-	var workers []uint64
-	for i := uint64(0); i < M; i++ {
-		if mask&(1<<i) != 0 {
-			workers = append(workers, i)
-		}
-	}
-	return workers
-}
-
-// distributeRows writes rows to the selected workers in round-robin order.
-// Each write is mutex-guarded so concurrent goroutines don't interleave lines.
-func distributeRows(rows [][]string, workers []*WorkerFile, selected []uint64) error {
-	if len(selected) == 0 {
-		return nil
-	}
-	rr := 0
-	for _, row := range rows {
-		idx := selected[rr%len(selected)]
-		w := workers[idx]
-
-		w.Mu.Lock()
-		writer := csv.NewWriter(w.File)
-		if err := writer.Write(row); err != nil {
-			w.Mu.Unlock()
-			return fmt.Errorf("writing to worker %d: %w", idx, err)
-		}
-		writer.Flush()
-		if err := writer.Error(); err != nil {
-			w.Mu.Unlock()
-			return fmt.Errorf("flushing worker %d: %w", idx, err)
-		}
-		w.Mu.Unlock()
-
-		w.Count++
-		rr++
-	}
-	return nil
-}
-
-// ConvertIID takes a slice of open CSV file descriptors, M (number of worker
-// output files), and ramBudgetBytes (the memory budget passed in as metadata).
-// It:
-//  1. Creates M temporary worker files, each wrapped in a WorkerFile struct.
-//  2. Launches one goroutine per input CSV that streams rows in batches sized
-//     according to ramBudgetBytes.
-//  3. For each batch, generates a random bitmask over M workers, extracts the
-//     set workers, then distributes rows across them in round-robin order.
+// ConvertIID streams rows from csvFiles and distributes them across M worker
+// output files using a dispatcher with a persistent buffer.
 //
-// The caller must close each WorkerFile in the returned slice when done.
-func ConvertIID(csvFiles []*os.File, M uint64, ramBudgetBytes uint64) ([]*WorkerFile, error) {
+// K controls how many rows the dispatcher accumulates before attempting a
+// dispatch round. ramBudgetBytes sizes the global channel capacity.
+func ConvertIID(csvFiles []*os.File, M uint64, ramBudgetBytes uint64, K int) ([]*WorkerFile, error) {
 	if M == 0 {
 		return nil, fmt.Errorf("M must be at least 1")
 	}
@@ -114,8 +49,12 @@ func ConvertIID(csvFiles []*os.File, M uint64, ramBudgetBytes uint64) ([]*Worker
 	if ramBudgetBytes == 0 {
 		return nil, fmt.Errorf("ramBudgetBytes must be greater than 0")
 	}
+	if K <= 0 {
+		return nil, fmt.Errorf("K must be at least 1")
+	}
 
-	// Create M worker output files in a temp directory
+	const workerChanCap = 64
+
 	tmpDir, err := os.MkdirTemp("", "iid_workers_*")
 	if err != nil {
 		return nil, fmt.Errorf("creating worker temp dir: %w", err)
@@ -132,73 +71,153 @@ func ConvertIID(csvFiles []*os.File, M uint64, ramBudgetBytes uint64) ([]*Worker
 			os.RemoveAll(tmpDir)
 			return nil, fmt.Errorf("creating worker file %d: %w", i, err)
 		}
-		workers[i] = &WorkerFile{File: fd}
+		workers[i] = &WorkerFile{
+			File: fd,
+			Ch:   make(chan [][]string, workerChanCap),
+		}
 	}
 
-	// Batch size derived from the caller-supplied RAM budget
-	batchSize := batchSizeFromBudget(ramBudgetBytes, 256)
+	var writerWg sync.WaitGroup
+	writerErrCh := make(chan error, M)
 
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(csvFiles))
-
-	for _, csvFile := range csvFiles {
-		wg.Add(1)
-		go func(f *os.File) {
-			defer wg.Done()
-
-			reader := csv.NewReader(f)
-			reader.ReuseRecord = true // avoids per-row allocations during streaming
-
-			batch := make([][]string, 0, batchSize)
-
-			flushBatch := func() error {
-				if len(batch) == 0 {
-					return nil
-				}
-				mask := randomBitmask(M)
-				selected := setWorkers(mask, M)
-				if err := distributeRows(batch, workers, selected); err != nil {
-					return err
-				}
-				batch = batch[:0]
-				return nil
-			}
-
-			for {
-				record, err := reader.Read()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					errCh <- fmt.Errorf("reading csv %q: %w", f.Name(), err)
-					return
-				}
-
-				// ReuseRecord means we must copy before batching
-				row := make([]string, len(record))
-				copy(row, record)
-				batch = append(batch, row)
-
-				if len(batch) >= batchSize {
-					if err := flushBatch(); err != nil {
-						errCh <- err
+	for i := uint64(0); i < M; i++ {
+		writerWg.Add(1)
+		go func(w *WorkerFile, idx uint64) {
+			defer writerWg.Done()
+			cw := csv.NewWriter(w.File)
+			for batch := range w.Ch {
+				for _, row := range batch {
+					if err := cw.Write(row); err != nil {
+						writerErrCh <- fmt.Errorf("worker %d write: %w", idx, err)
 						return
 					}
 				}
+				cw.Flush()
+				if err := cw.Error(); err != nil {
+					writerErrCh <- fmt.Errorf("worker %d flush: %w", idx, err)
+					return
+				}
+				w.Count += uint64(len(batch))
 			}
+		}(workers[i], i)
+	}
 
-			// Flush any remaining rows
-			if err := flushBatch(); err != nil {
-				errCh <- err
+	globalCh := make(chan []string, batchSizeFromBudget(ramBudgetBytes, 256))
+
+	var readerWg sync.WaitGroup
+	readerErrCh := make(chan error, len(csvFiles))
+
+	for _, csvFile := range csvFiles {
+		readerWg.Add(1)
+		go func(f *os.File) {
+			defer readerWg.Done()
+			r := csv.NewReader(f)
+			r.ReuseRecord = true
+			for {
+				record, err := r.Read()
+				if err == io.EOF {
+					return
+				}
+				if err != nil {
+					readerErrCh <- fmt.Errorf("reading %q: %w", f.Name(), err)
+					return
+				}
+				row := make([]string, len(record))
+				copy(row, record)
+				globalCh <- row
 			}
 		}(csvFile)
 	}
 
-	wg.Wait()
-	close(errCh)
+	go func() {
+		readerWg.Wait()
+		close(globalCh)
+	}()
 
-	// Collect errors from goroutines
-	for e := range errCh {
+	dispatchDone := make(chan struct{})
+
+	go func() {
+		defer close(dispatchDone)
+
+		buf := make([][]string, 0, K*2)
+		rrIdx := uint64(0)
+
+		tryDispatch := func() {
+			for attempt := uint64(0); attempt < M && len(buf) > 0; attempt++ {
+				w := workers[rrIdx%M]
+				rrIdx++
+
+				avail := cap(w.Ch) - len(w.Ch)
+				if avail <= 0 {
+					continue
+				}
+
+				send := avail
+				if send > len(buf) {
+					send = len(buf)
+				}
+
+				batch := make([][]string, send)
+				copy(batch, buf[:send])
+				buf = buf[send:]
+
+				w.Ch <- batch
+			}
+		}
+
+		for {
+			if len(buf) >= K {
+				tryDispatch()
+				continue
+			}
+
+			row, ok := <-globalCh
+			if !ok {
+				// Drain remaining buffer after all readers finish.
+				for len(buf) > 0 {
+					before := len(buf)
+					tryDispatch()
+					if len(buf) == before {
+						// All worker channels full — block on next RR worker.
+						w := workers[rrIdx%M]
+						rrIdx++
+						send := cap(w.Ch)
+						if send > len(buf) {
+							send = len(buf)
+						}
+						batch := make([][]string, send)
+						copy(batch, buf[:send])
+						buf = buf[send:]
+						w.Ch <- batch
+					}
+				}
+				return
+			}
+
+			buf = append(buf, row)
+		}
+	}()
+
+	<-dispatchDone
+
+	for _, w := range workers {
+		close(w.Ch)
+	}
+
+	writerWg.Wait()
+
+	close(readerErrCh)
+	close(writerErrCh)
+
+	for e := range readerErrCh {
+		if e != nil {
+			for _, w := range workers {
+				w.Close()
+			}
+			return nil, e
+		}
+	}
+	for e := range writerErrCh {
 		if e != nil {
 			for _, w := range workers {
 				w.Close()
