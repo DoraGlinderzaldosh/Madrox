@@ -6,48 +6,29 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"runtime"
 	"sync"
 )
 
-
+// WorkerFile wraps an output file descriptor with its own write mutex,
+// allowing concurrent goroutines to safely append rows to it.
 type WorkerFile struct {
 	File  *os.File
 	Mu    sync.Mutex
-	Count uint64
+	Count uint64 // total rows written to this worker
 }
 
-
+// Close closes the underlying file. Safe to call after all goroutines finish.
 func (w *WorkerFile) Close() error {
 	return w.File.Close()
 }
 
-
-func availableRAMBytes() uint64 {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-
-	available := ms.Sys - ms.HeapInuse
-	budget := uint64(float64(available) * 0.60)
-
-	const minBudget = 64 * 1024 * 1024  
-	const maxBudget = 2048 * 1024 * 1024
-
-	if budget < minBudget {
-		budget = minBudget
-	}
-	if budget > maxBudget {
-		budget = maxBudget
-	}
-	return budget
-}
-
-func batchSizeFromRAM(avgRowBytes uint64) int {
+// batchSizeFromBudget estimates how many CSV rows fit within ramBudgetBytes.
+// avgRowBytes is a rough per-row byte estimate (defaults to 256 if 0).
+func batchSizeFromBudget(ramBudgetBytes, avgRowBytes uint64) int {
 	if avgRowBytes == 0 {
 		avgRowBytes = 256
 	}
-	budget := availableRAMBytes()
-	size := budget / avgRowBytes
+	size := ramBudgetBytes / avgRowBytes
 	if size < 100 {
 		size = 100
 	}
@@ -57,7 +38,8 @@ func batchSizeFromRAM(avgRowBytes uint64) int {
 	return int(size)
 }
 
-
+// randomBitmask generates a random uint64 bitmask with M bits considered.
+// At least one bit is always set so we never get an empty worker set.
 func randomBitmask(M uint64) uint64 {
 	mask := rand.Uint64()
 	// Keep only the lower M bits
@@ -65,7 +47,7 @@ func randomBitmask(M uint64) uint64 {
 		mask &= (1 << M) - 1
 	}
 	if mask == 0 {
-		// Ensure at least one worker is selected
+		// Ensure at least one worker is always selected
 		mask = 1 << (rand.Uint64() % M)
 	}
 	return mask
@@ -112,12 +94,25 @@ func distributeRows(rows [][]string, workers []*WorkerFile, selected []uint64) e
 	return nil
 }
 
-func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
+// ConvertIID takes a slice of open CSV file descriptors, M (number of worker
+// output files), and ramBudgetBytes (the memory budget passed in as metadata).
+// It:
+//  1. Creates M temporary worker files, each wrapped in a WorkerFile struct.
+//  2. Launches one goroutine per input CSV that streams rows in batches sized
+//     according to ramBudgetBytes.
+//  3. For each batch, generates a random bitmask over M workers, extracts the
+//     set workers, then distributes rows across them in round-robin order.
+//
+// The caller must close each WorkerFile in the returned slice when done.
+func ConvertIID(csvFiles []*os.File, M uint64, ramBudgetBytes uint64) ([]*WorkerFile, error) {
 	if M == 0 {
 		return nil, fmt.Errorf("M must be at least 1")
 	}
 	if len(csvFiles) == 0 {
 		return nil, fmt.Errorf("no csv files provided")
+	}
+	if ramBudgetBytes == 0 {
+		return nil, fmt.Errorf("ramBudgetBytes must be greater than 0")
 	}
 
 	// Create M worker output files in a temp directory
@@ -131,7 +126,6 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 		path := fmt.Sprintf("%s/worker_%d.csv", tmpDir, i)
 		fd, err := os.Create(path)
 		if err != nil {
-		
 			for j := uint64(0); j < i; j++ {
 				workers[j].Close()
 			}
@@ -141,8 +135,8 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 		workers[i] = &WorkerFile{File: fd}
 	}
 
-	// Determine batch size from available RAM once (reused by all goroutines)
-	batchSize := batchSizeFromRAM(256)
+	// Batch size derived from the caller-supplied RAM budget
+	batchSize := batchSizeFromBudget(ramBudgetBytes, 256)
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(csvFiles))
@@ -153,7 +147,7 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 			defer wg.Done()
 
 			reader := csv.NewReader(f)
-			reader.ReuseRecord = true // reduces allocations during streaming
+			reader.ReuseRecord = true // avoids per-row allocations during streaming
 
 			batch := make([][]string, 0, batchSize)
 
@@ -180,7 +174,7 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 					return
 				}
 
-				// ReuseRecord means we must copy the record before batching
+				// ReuseRecord means we must copy before batching
 				row := make([]string, len(record))
 				copy(row, record)
 				batch = append(batch, row)
@@ -193,7 +187,7 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 				}
 			}
 
-			// Flush remaining rows
+			// Flush any remaining rows
 			if err := flushBatch(); err != nil {
 				errCh <- err
 			}
@@ -203,10 +197,9 @@ func ConvertIID(csvFiles []*os.File, M uint64) ([]*WorkerFile, error) {
 	wg.Wait()
 	close(errCh)
 
-	// Collect any errors from goroutines
+	// Collect errors from goroutines
 	for e := range errCh {
 		if e != nil {
-			// Close all workers before returning error
 			for _, w := range workers {
 				w.Close()
 			}
