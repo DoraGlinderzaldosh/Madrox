@@ -1,0 +1,9 @@
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/gpu_protocol.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/master_core.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/master.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/simulated_client.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/supermaster_core.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/supermaster.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/submit_subtasks.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/edit_cache.dir
+/home/technomad/Documents/repos/Madrox/build/CMakeFiles/rebuild_cache.dir
