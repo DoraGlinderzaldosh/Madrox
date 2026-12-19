@@ -233,7 +233,42 @@ int main() {
         if (std::any_of(remaining.begin(), remaining.end(), [&](const auto& item) {
             return item.task.task_id() == expiredTaskId;
         })) return 35;
-        std::cout << "PostgreSQL reservation lifecycle passed\n";
+        DispatchRetryRecord retryRecord;
+        retryRecord.batch_id = "dispatch-retry-" + suffix;
+        retryRecord.master_id = masterId;
+        retryRecord.endpoint = "127.0.0.1:7101";
+        retryRecord.payload = std::string("protobuf\0payload", 15);
+        retryRecord.retry_count = 2;
+        retryRecord.next_retry_ms = 0;
+        if (!store.enqueueDispatchRetry(retryRecord, 8)) return 46;
+        if (store.dispatchRetryQueueSize() == 0) return 47;
+        auto dueRetries = store.loadDueDispatchRetries(now, 8);
+        auto persistedRetry = std::find_if(dueRetries.begin(), dueRetries.end(), [&](const auto& item) {
+            return item.batch_id == retryRecord.batch_id;
+        });
+        if (persistedRetry == dueRetries.end() || persistedRetry->payload != retryRecord.payload ||
+            persistedRetry->retry_count != retryRecord.retry_count) return 48;
+        auto secondRead = store.loadDueDispatchRetries(now, 8);
+        if (std::any_of(secondRead.begin(), secondRead.end(), [&](const auto& item) {
+            return item.batch_id == retryRecord.batch_id;
+        })) return 49;
+        {
+            PostgresStore reopenedStore(connection);
+            auto afterRestart = reopenedStore.loadDueDispatchRetries(now + 30001, 8);
+            auto durable = std::find_if(afterRestart.begin(), afterRestart.end(), [&](const auto& item) {
+                return item.batch_id == retryRecord.batch_id && item.payload == retryRecord.payload;
+            });
+            if (durable == afterRestart.end()) return 54;
+        }
+        if (!store.deleteDispatchRetry(retryRecord.batch_id)) return 50;
+        if (store.dispatchRetryQueueSize() != 0) return 51;
+        DispatchRetryRecord deadRecord = retryRecord;
+        deadRecord.batch_id += "-dead";
+        if (!store.deadLetterDispatchRetryRecord(deadRecord, "retry limit reached")) return 52;
+        DispatchRetryRecord overflowRecord = retryRecord;
+        overflowRecord.batch_id += "-overflow";
+        if (store.enqueueDispatchRetry(overflowRecord, 0)) return 53;
+        std::cout << "PostgreSQL reservation and dispatch retry lifecycle passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

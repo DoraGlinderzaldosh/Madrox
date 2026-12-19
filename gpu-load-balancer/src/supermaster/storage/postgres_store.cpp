@@ -199,6 +199,26 @@ void PostgresStore::initialize() {
             reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY(task_id,assignment_id)
         );
+        CREATE TABLE IF NOT EXISTS dispatch_retry_queue (
+            batch_id TEXT PRIMARY KEY,
+            master_id TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            payload BYTEA NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            next_retry_ms BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS dispatch_retry_due_idx ON dispatch_retry_queue(next_retry_ms);
+        CREATE TABLE IF NOT EXISTS dispatch_dead_letters (
+            batch_id TEXT PRIMARY KEY,
+            master_id TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            payload BYTEA NOT NULL,
+            retry_count INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
         CREATE TABLE IF NOT EXISTS task_results (
             task_id TEXT PRIMARY KEY REFERENCES subtasks(task_id),
             master_id TEXT NOT NULL,
@@ -696,4 +716,105 @@ std::optional<RecoveredAssignment> PostgresStore::requeueExpiredAssignment(
     executeParams(connection_, "DELETE FROM assignments WHERE task_id=$1", {candidate.task.task_id()});
     tx.commit();
     return recovered;
+}
+
+
+bool PostgresStore::enqueueDispatchRetry(const DispatchRetryRecord& record, size_t maxPending) {
+    std::lock_guard lock(mutex_);
+    Transaction tx(connection_);
+    auto count = executeParams(connection_,
+        "SELECT COUNT(*) FROM dispatch_retry_queue WHERE batch_id <> $1", {record.batch_id});
+    if (parseUnsigned(value(count.get(), 0, 0)) >= maxPending) {
+        executeParams(connection_, R"SQL(
+            INSERT INTO dispatch_dead_letters(batch_id,master_id,endpoint,payload,retry_count,reason)
+            VALUES($1,$2,$3,decode($4,'hex'),$5::INTEGER,'retry queue capacity exceeded')
+            ON CONFLICT(batch_id) DO NOTHING
+        )SQL", {record.batch_id, record.master_id, record.endpoint, toHex(record.payload),
+                std::to_string(record.retry_count)});
+        executeParams(connection_, "DELETE FROM dispatch_retry_queue WHERE batch_id=$1", {record.batch_id});
+        tx.commit();
+        return false;
+    }
+    executeParams(connection_, R"SQL(
+        INSERT INTO dispatch_retry_queue(batch_id,master_id,endpoint,payload,retry_count,next_retry_ms)
+        VALUES($1,$2,$3,decode($4,'hex'),$5::INTEGER,$6::BIGINT)
+        ON CONFLICT(batch_id) DO UPDATE SET payload=EXCLUDED.payload,
+            retry_count=EXCLUDED.retry_count,next_retry_ms=EXCLUDED.next_retry_ms,updated_at=NOW()
+    )SQL", {record.batch_id, record.master_id, record.endpoint, toHex(record.payload),
+            std::to_string(record.retry_count), number(record.next_retry_ms)});
+    tx.commit();
+    return true;
+}
+
+std::vector<DispatchRetryRecord> PostgresStore::loadDueDispatchRetries(uint64_t now, size_t limit) {
+    std::lock_guard lock(mutex_);
+    Transaction tx(connection_);
+    auto result = executeParams(connection_, R"SQL(
+        SELECT batch_id,master_id,endpoint,encode(payload,'hex'),retry_count,next_retry_ms
+        FROM dispatch_retry_queue WHERE next_retry_ms <= $1::BIGINT
+        ORDER BY next_retry_ms,created_at LIMIT $2::BIGINT FOR UPDATE SKIP LOCKED
+    )SQL", {number(now), number(limit)});
+    std::vector<DispatchRetryRecord> records;
+    for (int row = 0; row < PQntuples(result.get()); ++row) {
+        DispatchRetryRecord record;
+        record.batch_id = value(result.get(), row, 0);
+        record.master_id = value(result.get(), row, 1);
+        record.endpoint = value(result.get(), row, 2);
+        const auto hex = value(result.get(), row, 3);
+        record.payload.reserve(hex.size() / 2);
+        for (size_t i = 0; i + 1 < hex.size(); i += 2)
+            record.payload.push_back(static_cast<char>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+        record.retry_count = static_cast<uint32_t>(parseUnsigned(value(result.get(), row, 4)));
+        record.next_retry_ms = parseUnsigned(value(result.get(), row, 5));
+        records.push_back(std::move(record));
+    }
+    for (const auto& record : records) {
+        executeParams(connection_, "UPDATE dispatch_retry_queue SET next_retry_ms=$2::BIGINT,updated_at=NOW() WHERE batch_id=$1",
+                      {record.batch_id, number(now + 30000)});
+    }
+    tx.commit();
+    return records;
+}
+
+bool PostgresStore::deleteDispatchRetry(const std::string& batchId) {
+    std::lock_guard lock(mutex_);
+    auto result = executeParams(connection_, "DELETE FROM dispatch_retry_queue WHERE batch_id=$1", {batchId});
+    return changedOne(result.get());
+}
+
+bool PostgresStore::deadLetterDispatchRetry(const std::string& batchId, const std::string& reason) {
+    std::lock_guard lock(mutex_);
+    Transaction tx(connection_);
+    auto result = executeParams(connection_, R"SQL(
+        INSERT INTO dispatch_dead_letters(batch_id,master_id,endpoint,payload,retry_count,reason)
+        SELECT batch_id,master_id,endpoint,payload,retry_count,$2
+        FROM dispatch_retry_queue WHERE batch_id=$1
+        ON CONFLICT(batch_id) DO NOTHING
+    )SQL", {batchId, reason});
+    executeParams(connection_, "DELETE FROM dispatch_retry_queue WHERE batch_id=$1", {batchId});
+    tx.commit();
+    return PQcmdTuples(result.get()) == "1";
+}
+
+
+bool PostgresStore::deadLetterDispatchRetryRecord(const DispatchRetryRecord& record,
+                                                   const std::string& reason) {
+    std::lock_guard lock(mutex_);
+    Transaction tx(connection_);
+    auto result = executeParams(connection_, R"SQL(
+        INSERT INTO dispatch_dead_letters(batch_id,master_id,endpoint,payload,retry_count,reason)
+        VALUES($1,$2,$3,decode($4,'hex'),$5::INTEGER,$6)
+        ON CONFLICT(batch_id) DO NOTHING
+    )SQL", {record.batch_id, record.master_id, record.endpoint, toHex(record.payload),
+            std::to_string(record.retry_count), reason});
+    executeParams(connection_, "DELETE FROM dispatch_retry_queue WHERE batch_id=$1", {record.batch_id});
+    tx.commit();
+    return changedOne(result.get());
+}
+
+
+size_t PostgresStore::dispatchRetryQueueSize() {
+    std::lock_guard lock(mutex_);
+    auto result = execute(connection_, "SELECT COUNT(*) FROM dispatch_retry_queue");
+    return static_cast<size_t>(parseUnsigned(value(result.get(), 0, 0)));
 }

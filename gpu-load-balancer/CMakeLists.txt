@@ -59,6 +59,7 @@ add_library(supermaster_core STATIC
     src/supermaster/subtask_queue.cpp
     src/supermaster/master_selector.cpp
     src/supermaster/supermaster_service.cpp
+    src/supermaster/dispatch_worker_pool.cpp
     src/supermaster/storage/postgres_store.cpp
 )
 target_include_directories(supermaster_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -76,6 +77,14 @@ if(BUILD_TESTING)
     add_executable(scheduler_unit_test tests/scheduler_unit_test.cpp)
     target_link_libraries(scheduler_unit_test PRIVATE master_core supermaster_core)
     add_test(NAME scheduler_unit_test COMMAND scheduler_unit_test)
+
+    add_executable(dispatch_worker_pool_test tests/dispatch_worker_pool_test.cpp)
+    target_link_libraries(dispatch_worker_pool_test PRIVATE supermaster_core)
+    add_test(NAME dispatch_worker_pool_test COMMAND dispatch_worker_pool_test)
+
+    add_executable(dispatch_grpc_concurrency_test tests/dispatch_grpc_concurrency_test.cpp)
+    target_link_libraries(dispatch_grpc_concurrency_test PRIVATE supermaster_core)
+    add_test(NAME dispatch_grpc_concurrency_test COMMAND dispatch_grpc_concurrency_test)
 
     add_executable(postgres_reservation_test tests/postgres_reservation_test.cpp)
     target_link_libraries(postgres_reservation_test PRIVATE supermaster_core PostgreSQL::PostgreSQL)

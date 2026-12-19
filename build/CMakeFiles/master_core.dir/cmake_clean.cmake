@@ -1,6 +1,8 @@
 file(REMOVE_RECURSE
   "CMakeFiles/master_core.dir/src/client_manager.cpp.o"
   "CMakeFiles/master_core.dir/src/client_manager.cpp.o.d"
+  "CMakeFiles/master_core.dir/src/durable_outbox.cpp.o"
+  "CMakeFiles/master_core.dir/src/durable_outbox.cpp.o.d"
   "CMakeFiles/master_core.dir/src/master_service.cpp.o"
   "CMakeFiles/master_core.dir/src/master_service.cpp.o.d"
   "CMakeFiles/master_core.dir/src/resource_manager.cpp.o"

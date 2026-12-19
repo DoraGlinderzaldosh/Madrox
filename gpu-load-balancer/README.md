@@ -175,3 +175,66 @@ After successful completion, the matching Master reservation counters should ret
 - The Supermaster periodically queries the target Master for expired, unconfirmed assignments. It only releases and requeues when the Master confirms the assignment is absent or rejected; if the Master is unreachable, the reservation is retained.
 
 The PostgreSQL integration test now covers per-device reservation limits, completion release/idempotency, rejection release/requeue/idempotency, and expired-assignment reconciliation. The scheduler unit test covers device pinning, client rejection reporting, acknowledgement timeout reporting, reassignment after rejection, and outbox persistence across reporter restarts.
+
+
+## Concurrent Master Allocation
+
+The Supermaster now has a separate bounded allocation worker pool. The dispatcher
+feeds pending subtasks to allocation workers, which independently evaluate eligible
+Masters, choose a target Master and GPU device, reserve capacity, persist the
+assignment, and prepare a batch. Multiple batches can therefore be selected and
+prepared at the same time instead of performing all Master selection in the main
+dispatch loop.
+
+Set `GPU_LB_MAX_CONCURRENT_ALLOCATIONS` to configure the maximum number of
+simultaneous allocation workers. It defaults to `8` and is clamped to `1..64`.
+Allocation and network dispatch have separate limits:
+`GPU_LB_MAX_CONCURRENT_DISPATCHES` controls assignment RPC workers.
+
+Selection uses a current registry snapshot, but snapshots can become stale while
+other allocation workers are running. The in-memory registry reservation is therefore
+checked under its mutex, and PostgreSQL assignment/reservation persistence is
+serialized through the store's transaction lock. If a competing worker has already
+claimed the selected capacity, the task is returned to the pending queue rather than
+being double-allocated.
+
+The resulting pipeline is: parallel Master/GPU selection and batch preparation,
+coordinated resource reservation, then parallel assignment RPC dispatch.
+
+## Concurrent Supermaster Dispatch
+
+The Supermaster dispatch loop sends assignment batches concurrently instead of waiting
+for each Master RPC to finish before starting the next one. Each in-flight batch runs
+in its own worker thread. The number of active dispatch workers is bounded to protect
+the Supermaster and downstream Masters.
+
+Set `GPU_LB_MAX_CONCURRENT_DISPATCHES` to configure the maximum number of simultaneous
+assignment RPCs. It defaults to `8` and is clamped to the range `1..64`.
+
+Each worker retries a failed assignment RPC up to three times with a short delay. If
+all attempts fail, the serialized batch is persisted in PostgreSQL with exponential
+backoff. The worker then exits and is joined/reaped by the dispatcher; a later retry
+uses a fresh worker thread. The persistent retry queue is bounded to 256 batches.
+Overflow and retry exhaustion move batches into a PostgreSQL dead-letter table while
+keeping assignment reservations safe for lease reconciliation.
+
+The dispatcher uses the same bounded pool for expired-assignment status checks, so
+reconciliation no longer blocks new assignment RPCs. On shutdown, active RPCs are
+cancelled and workers are joined. Periodic `[DispatchMetrics]` logs expose throughput,
+latency, queue depth, retries, worker utilization and reconciliation outcomes.
+
+The `dispatch_worker_pool_test` verifies concurrency limits, worker reaping, capacity
+reuse and cancellation. `dispatch_grpc_concurrency_test` verifies concurrent real gRPC
+assignment and assignment-status RPCs against two in-process Master services.
+
+## Dispatcher concurrency and reliability
+
+The Supermaster uses a bounded allocation worker pool plus a bounded dispatch/reconciliation worker pool. Configure allocation concurrency with `GPU_LB_MAX_CONCURRENT_ALLOCATIONS` (1–64, default 8) and assignment/reconciliation concurrency with `GPU_LB_MAX_CONCURRENT_DISPATCHES` (1–64, default 8). Assignment workers use three RPC attempts per worker with short retry delays. After ten failed worker rounds, a batch is moved to the PostgreSQL `dispatch_dead_letters` table.
+
+Retry batches are stored in PostgreSQL (`dispatch_retry_queue`) with the serialized assignment request, target Master, retry count, and next retry time. Due rows are claimed transactionally for 30 seconds so the dispatcher does not launch the same retry repeatedly. A successful retry removes its row. If the retry queue reaches 256 rows, the new batch is moved to the dead-letter table; its assignment reservation remains protected and the expired-assignment reconciler can safely recover it.
+
+The worker pool supports cancellation. On Supermaster shutdown, active gRPC calls receive `TryCancel`, retry waits stop, and the dispatcher joins all worker threads before exiting. Reconciliation RPCs run concurrently through the same bounded pool instead of blocking the dispatch loop.
+
+Every ten seconds the Supermaster emits `[DispatchMetrics]` with dispatch throughput, active worker count, pending task depth, persistent retry depth, RPC attempts, retries, dead letters/overflows, reconciliation outcomes, and dispatch latency. These are operational logs, not a user-facing metrics endpoint.
+
+Tests include worker-pool concurrency/limit/cancellation checks, real concurrent gRPC `AssignTasks` calls against two in-process Master servers, and PostgreSQL retry persistence/claim/dead-letter/overflow checks in `postgres_reservation_test`.

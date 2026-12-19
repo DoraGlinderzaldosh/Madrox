@@ -2,6 +2,7 @@
 
 #include "gpu_lb.pb.h"
 #include <libpq-fe.h>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -21,6 +22,15 @@ struct ResourceReservation {
 struct CompletionOutcome {
     bool released = false;
     ResourceReservation reservation;
+};
+
+struct DispatchRetryRecord {
+    std::string batch_id;
+    std::string master_id;
+    std::string endpoint;
+    std::string payload;
+    uint32_t retry_count = 0;
+    uint64_t next_retry_ms = 0;
 };
 
 struct RecoveredAssignment {
@@ -60,6 +70,12 @@ public:
     std::optional<RecoveredAssignment> rejectTask(const gpu::lb::v1::ReportTaskRejectionRequest& request);
     std::vector<RecoveredAssignment> loadExpiredAssignments(uint64_t nowMs);
     std::optional<RecoveredAssignment> requeueExpiredAssignment(const RecoveredAssignment& candidate);
+    bool enqueueDispatchRetry(const DispatchRetryRecord& record, size_t maxPending);
+    std::vector<DispatchRetryRecord> loadDueDispatchRetries(uint64_t nowMs, size_t limit);
+    bool deleteDispatchRetry(const std::string& batchId);
+    bool deadLetterDispatchRetry(const std::string& batchId, const std::string& reason);
+    bool deadLetterDispatchRetryRecord(const DispatchRetryRecord& record, const std::string& reason);
+    size_t dispatchRetryQueueSize();
 
 private:
     PGconn* connection_ = nullptr;

@@ -43,6 +43,12 @@
 },
 {
   "directory": "/home/technomad/Documents/repos/Madrox/build",
+  "command": "/usr/bin/g++  -I/home/technomad/Documents/repos/Madrox/gpu-load-balancer/include -I/home/technomad/Documents/repos/Madrox/build/generated -g -std=c++23 -pthread -o CMakeFiles/master_core.dir/src/durable_outbox.cpp.o -c /home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/durable_outbox.cpp",
+  "file": "/home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/durable_outbox.cpp",
+  "output": "CMakeFiles/master_core.dir/src/durable_outbox.cpp.o"
+},
+{
+  "directory": "/home/technomad/Documents/repos/Madrox/build",
   "command": "/usr/bin/g++  -I/home/technomad/Documents/repos/Madrox/gpu-load-balancer/include -I/home/technomad/Documents/repos/Madrox/build/generated -g -std=c++23 -pthread -o CMakeFiles/master.dir/src/master_main.cpp.o -c /home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/master_main.cpp",
   "file": "/home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/master_main.cpp",
   "output": "CMakeFiles/master.dir/src/master_main.cpp.o"
@@ -106,5 +112,17 @@
   "command": "/usr/bin/g++  -I/home/technomad/Documents/repos/Madrox/build/generated -g -std=c++23 -pthread -o CMakeFiles/submit_subtasks.dir/src/supermaster/submit_subtasks.cpp.o -c /home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/supermaster/submit_subtasks.cpp",
   "file": "/home/technomad/Documents/repos/Madrox/gpu-load-balancer/src/supermaster/submit_subtasks.cpp",
   "output": "CMakeFiles/submit_subtasks.dir/src/supermaster/submit_subtasks.cpp.o"
+},
+{
+  "directory": "/home/technomad/Documents/repos/Madrox/build",
+  "command": "/usr/bin/g++  -I/home/technomad/Documents/repos/Madrox/gpu-load-balancer/include -I/home/technomad/Documents/repos/Madrox/build/generated -isystem /usr/include/postgresql -g -std=c++23 -pthread -o CMakeFiles/scheduler_unit_test.dir/tests/scheduler_unit_test.cpp.o -c /home/technomad/Documents/repos/Madrox/gpu-load-balancer/tests/scheduler_unit_test.cpp",
+  "file": "/home/technomad/Documents/repos/Madrox/gpu-load-balancer/tests/scheduler_unit_test.cpp",
+  "output": "CMakeFiles/scheduler_unit_test.dir/tests/scheduler_unit_test.cpp.o"
+},
+{
+  "directory": "/home/technomad/Documents/repos/Madrox/build",
+  "command": "/usr/bin/g++  -I/home/technomad/Documents/repos/Madrox/gpu-load-balancer/include -I/home/technomad/Documents/repos/Madrox/build/generated -isystem /usr/include/postgresql -g -std=c++23 -pthread -o CMakeFiles/postgres_reservation_test.dir/tests/postgres_reservation_test.cpp.o -c /home/technomad/Documents/repos/Madrox/gpu-load-balancer/tests/postgres_reservation_test.cpp",
+  "file": "/home/technomad/Documents/repos/Madrox/gpu-load-balancer/tests/postgres_reservation_test.cpp",
+  "output": "CMakeFiles/postgres_reservation_test.dir/tests/postgres_reservation_test.cpp.o"
 }
 ]
